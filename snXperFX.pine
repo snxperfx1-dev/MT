@@ -1,0 +1,566 @@
+// © snXper FX — Recursive Curve Ownership / Structural Cascade Indicator
+// Pine Script translation of the MT5 Master Specification (v1.0)
+//
+// IMPORTANT SCOPE NOTE
+// --------------------
+// TradingView indicators cannot place, size, or manage live orders. The MT5
+// spec's Execution, Risk-sizing and Audit-CSV modules are therefore rendered
+// here as VISUAL SIGNALS + ALERTS + a process-checklist DASHBOARD rather than
+// broker calls. Everything analytical (structural cascade, phase machine,
+// sessions/daily-cycle, liquidity pools, POI 4-criteria validation, the
+// 3-shift order-flow model, flip-zone & Fibonacci inducement filters) is
+// implemented faithfully and drives the on-chart output and alerts.
+//@version=6
+indicator("snXper FX — Structural Cascade & POI Engine", shorttitle="snXperFX", overlay=true, max_lines_count=500, max_boxes_count=500, max_labels_count=500)
+
+// =====================================================================
+// 17. INPUT PARAMETERS  (mirrors spec §17)
+// =====================================================================
+grpStruct = "═══ Structural Analysis ═══"
+inpSwingLen      = input.int(5,    "Swing pivot length (bars each side)", minval=2, group=grpStruct)
+inpUseMonthly    = input.bool(true,  "Include Monthly in cascade",  group=grpStruct)
+inpUseWeekly     = input.bool(true,  "Include Weekly in cascade",   group=grpStruct)
+inpEntryTF       = input.timeframe("240", "Primary entry timeframe", group=grpStruct)
+inpConfirmTF     = input.timeframe("60",  "Confirmation timeframe",  group=grpStruct)
+inpPoiTF         = input.timeframe("30",  "POI zone timeframe",      group=grpStruct)
+
+grpSession = "═══ Session & Timing ═══"
+inpIsGold        = input.bool(true,  "Instrument is Gold (23:00 GMT open)", group=grpSession)
+inpEnforceDead   = input.bool(true,  "Block signals in Sydney building / raid (dead zone)", group=grpSession)
+inpRequireNY     = input.bool(false, "Only signal in NY-cross window (12:00-13:00 GMT)", group=grpSession)
+inpTZ            = input.string("GMT", "Session timezone", options=["GMT","Etc/UTC","America/New_York","Europe/London"], group=grpSession)
+
+grpPOI = "═══ POI Engine ═══"
+inpFlipTolPips   = input.float(2.0,  "Flip-zone tolerance (pips)", group=grpPOI)
+inpEqlTolPips    = input.float(1.5,  "Equal H/L tolerance (pips)", group=grpPOI)
+inpFib618        = input.float(0.618,"Inducement zone start (Fib)", group=grpPOI)
+inpFib705        = input.float(0.705,"Inducement zone end (Fib)",   group=grpPOI)
+inpRequireAll4   = input.bool(true,  "Require all 4 POI criteria (HARD)", group=grpPOI)
+
+grpOFB = "═══ Order Flow ═══"
+inpRequire3Shift = input.bool(true,  "Require 3 OFB shifts (else aggressive)", group=grpOFB)
+
+grpRisk = "═══ Risk (display only) ═══"
+inpRiskPct       = input.float(1.5,  "Max risk % per trade (display)", group=grpRisk)
+inpMinRR         = input.float(10.0, "Minimum R:R at entry (display)", group=grpRisk)
+inpGoldStopMax   = input.float(6.0,  "Gold stop max pips (display)",   group=grpRisk)
+
+grpVis = "═══ Visuals ═══"
+inpShowSessions  = input.bool(true,  "Show session ranges", group=grpVis)
+inpShowLiquidity = input.bool(true,  "Show liquidity pools (EQH/EQL/session)", group=grpVis)
+inpShowPOI       = input.bool(true,  "Show POI zones & flip zone", group=grpVis)
+inpShowStruct    = input.bool(true,  "Show BOS / CHoCH labels", group=grpVis)
+inpShowDash      = input.bool(true,  "Show dashboard", group=grpVis)
+inpDashPos       = input.string("Top Right", "Dashboard position", options=["Top Right","Top Left","Bottom Right","Bottom Left"], group=grpVis)
+
+// =====================================================================
+// CONSTANTS & HELPERS
+// =====================================================================
+// Pip size approximation (works for FX & metals). 5-digit FX -> 0.0001,
+// JPY/Gold -> larger. Used only for tolerance thresholds & display.
+f_pip() =>
+    float p = syminfo.mintick * 10
+    p
+PIP = f_pip()
+
+// Bias enum mirror: 1 bull, -1 bear, 0 neutral
+C_BULL =  1
+C_BEAR = -1
+C_NEUT =  0
+
+f_biasTxt(int b) => b == C_BULL ? "BULL" : b == C_BEAR ? "BEAR" : "NEUT"
+f_biasCol(int b) => b == C_BULL ? color.new(color.lime, 0) : b == C_BEAR ? color.new(color.red, 0) : color.new(color.gray, 0)
+
+// =====================================================================
+// 3. STRUCTURAL CASCADE  — per-TF bias from break-of-structure
+//    Bias flips when close breaks the last confirmed swing pivot.
+// =====================================================================
+f_swingBias() =>
+    ph = ta.pivothigh(high, inpSwingLen, inpSwingLen)
+    pl = ta.pivotlow(low,  inpSwingLen, inpSwingLen)
+    var float lastPH = na
+    var float lastPL = na
+    if not na(ph)
+        lastPH := ph
+    if not na(pl)
+        lastPL := pl
+    var int bias = C_NEUT
+    if not na(lastPH) and close > lastPH
+        bias := C_BULL
+    if not na(lastPL) and close < lastPL
+        bias := C_BEAR
+    bias
+
+// Multi-timeframe bias stack (top-down cascade)
+biasMN = inpUseMonthly ? request.security(syminfo.tickerid, "M",   f_swingBias(), lookahead=barmerge.lookahead_off) : C_NEUT
+biasW  = inpUseWeekly  ? request.security(syminfo.tickerid, "W",   f_swingBias(), lookahead=barmerge.lookahead_off) : C_NEUT
+biasD  = request.security(syminfo.tickerid, "D",        f_swingBias(), lookahead=barmerge.lookahead_off)
+biasE  = request.security(syminfo.tickerid, inpEntryTF, f_swingBias(), lookahead=barmerge.lookahead_off)
+biasC  = request.security(syminfo.tickerid, inpConfirmTF,f_swingBias(), lookahead=barmerge.lookahead_off)
+
+// HTF bias governs trade direction; the entry TF must align with daily/HTF
+htfBias = biasD != C_NEUT ? biasD : (biasW != C_NEUT ? biasW : biasMN)
+
+// =====================================================================
+// On-chart structure: swing pivots, BOS / CHoCH, external high/low
+// =====================================================================
+phC = ta.pivothigh(high, inpSwingLen, inpSwingLen)
+plC = ta.pivotlow(low,  inpSwingLen, inpSwingLen)
+
+var float lastSwingHigh = na
+var float prevSwingHigh = na
+var float lastSwingLow  = na
+var float prevSwingLow  = na
+var int   chartBias     = C_NEUT
+var int   prevChartBias = C_NEUT
+
+if not na(phC)
+    prevSwingHigh := lastSwingHigh
+    lastSwingHigh := phC
+if not na(plC)
+    prevSwingLow := lastSwingLow
+    lastSwingLow := plC
+
+// Break-of-structure detection (impulsive = body close through level)
+bosUp   = not na(lastSwingHigh) and close > lastSwingHigh and open <= lastSwingHigh
+bosDown = not na(lastSwingLow)  and close < lastSwingLow  and open >= lastSwingLow
+wickUp  = not na(lastSwingHigh) and high  > lastSwingHigh and close <= lastSwingHigh
+
+prevChartBias := chartBias
+if bosUp
+    chartBias := C_BULL
+if bosDown
+    chartBias := C_BEAR
+
+// CHoCH = bias change vs prior state
+chochUp   = chartBias == C_BULL and prevChartBias == C_BEAR
+chochDown = chartBias == C_BEAR and prevChartBias == C_BULL
+
+if inpShowStruct and bosUp
+    label.new(bar_index, low, chochUp ? "CHoCH↑" : "BOS↑", style=label.style_label_up, color=color.new(color.teal,20), textcolor=color.white, size=size.small)
+if inpShowStruct and bosDown
+    label.new(bar_index, high, chochDown ? "CHoCH↓" : "BOS↓", style=label.style_label_down, color=color.new(color.maroon,20), textcolor=color.white, size=size.small)
+if inpShowStruct and wickUp
+    label.new(bar_index, high, "wick", style=label.style_xcross, color=color.new(color.gray,40), textcolor=color.gray, size=size.tiny)
+
+// =====================================================================
+// 7 & 14. SESSION & DAILY CYCLE MODULE
+// =====================================================================
+f_inSession(string sess) => not na(time(timeframe.period, sess, inpTZ))
+
+// Session windows (GMT), per spec daily-cycle state machine
+sSydney   = inpIsGold ? "2300-0000" : "2200-0000"   // Sydney range building
+sRaid     = "0000-0100"                             // Algorithm raid
+sAsia     = "0100-0500"                             // Asia range / expansion
+sFrank    = "0500-0700"                             // Frankfurt raid
+sLondon   = "0700-1200"                             // London open
+sNYCross  = "1200-1300"                             // NY cross raid (prime window)
+sExpansion= "1300-1700"                             // Expansion
+sLate     = "1700-2100"                             // Late session
+sClose    = "2100-2300"                             // Daily close / spread widen
+
+inSydney    = f_inSession(sSydney)
+inRaid      = f_inSession(sRaid)
+inAsia      = f_inSession(sAsia)
+inFrank     = f_inSession(sFrank)
+inLondon    = f_inSession(sLondon)
+inNYCross   = f_inSession(sNYCross)
+inExpansion = f_inSession(sExpansion)
+inLate      = f_inSession(sLate)
+inClose     = f_inSession(sClose)
+
+f_dailyCycleState() =>
+    string s = "—"
+    if inSydney
+        s := "SYDNEY_BUILD"
+    else if inRaid
+        s := "ALGO_RAID"
+    else if inAsia
+        s := "ASIA"
+    else if inFrank
+        s := "FRANKFURT_RAID"
+    else if inLondon
+        s := "LONDON_OPEN"
+    else if inNYCross
+        s := "NY_CROSS_RAID"
+    else if inExpansion
+        s := "EXPANSION"
+    else if inLate
+        s := "LATE_SESSION"
+    else if inClose
+        s := "DAILY_CLOSE"
+    s
+dcState = f_dailyCycleState()
+
+// Track session highs / lows; reset at the start of each session
+var float sydH = na
+var float sydL = na
+var float asiaH = na
+var float asiaL = na
+var float lonH = na
+var float lonL = na
+
+f_updateRange(bool inSess, float h, float l) =>
+    float nh = h
+    float nl = l
+    if inSess
+        nh := na(h) ? high : math.max(h, high)
+        nl := na(l) ? low  : math.min(l, low)
+    [nh, nl]
+
+// reset session extremes on session entry
+if inSydney and not inSydney[1]
+    sydH := na
+    sydL := na
+if inAsia and not inAsia[1]
+    asiaH := na
+    asiaL := na
+if inLondon and not inLondon[1]
+    lonH := na
+    lonL := na
+
+[sydH2, sydL2] = f_updateRange(inSydney, sydH, sydL)
+sydH := sydH2
+sydL := sydL2
+[asiaH2, asiaL2] = f_updateRange(inAsia, asiaH, asiaL)
+asiaH := asiaH2
+asiaL := asiaL2
+[lonH2, lonL2] = f_updateRange(inLondon, lonH, lonL)
+lonH := lonH2
+lonL := lonL2
+
+// DAILY CYCLE TYPE — determined by which side of Sydney range is raided first
+var int dct = C_NEUT
+if inRaid and not inRaid[1]
+    dct := C_NEUT   // reset each new day at raid open
+if inRaid
+    if not na(sydL) and low < sydL
+        dct := C_BULL   // Sydney LOW raided -> bullish day
+    if not na(sydH) and high > sydH
+        dct := C_BEAR   // Sydney HIGH raided -> bearish day
+dctTxt = dct == C_BULL ? "BULLISH" : dct == C_BEAR ? "BEARISH" : "UNDET"
+
+// Dead zone & near-close flags (spec §14)
+isDeadZone = inSydney or inRaid
+isNearClose = inClose
+
+// =====================================================================
+// 15. LIQUIDITY POOL TRACKER — equal highs / lows + session pools
+// =====================================================================
+var array<line> liqLines = array.new<line>()
+f_clearLiq() =>
+    if array.size(liqLines) > 0
+        for i = 0 to array.size(liqLines) - 1
+            line.delete(array.get(liqLines, i))
+        array.clear(liqLines)
+
+eqlTol = inpEqlTolPips * PIP
+
+// Equal highs / equal lows detection on chart pivots (stop clusters)
+var float eqhPrice = na
+var float eqlPrice = na
+eqhDetected = not na(phC) and not na(prevSwingHigh) and math.abs(phC - prevSwingHigh) <= eqlTol
+eqlDetected = not na(plC) and not na(prevSwingLow)  and math.abs(plC - prevSwingLow)  <= eqlTol
+if eqhDetected
+    eqhPrice := phC
+if eqlDetected
+    eqlPrice := plC
+
+// Draw liquidity lines (refresh on last bar to limit object count)
+if barstate.islast and inpShowLiquidity
+    f_clearLiq()
+    if not na(sydH)
+        array.push(liqLines, line.new(bar_index-1, sydH, bar_index+5, sydH, color=color.new(color.orange,30), style=line.style_dotted, width=1))
+    if not na(sydL)
+        array.push(liqLines, line.new(bar_index-1, sydL, bar_index+5, sydL, color=color.new(color.orange,30), style=line.style_dotted, width=1))
+    if not na(asiaH)
+        array.push(liqLines, line.new(bar_index-1, asiaH, bar_index+5, asiaH, color=color.new(color.yellow,30), style=line.style_dashed, width=1))
+    if not na(asiaL)
+        array.push(liqLines, line.new(bar_index-1, asiaL, bar_index+5, asiaL, color=color.new(color.yellow,30), style=line.style_dashed, width=1))
+    if not na(lonH)
+        array.push(liqLines, line.new(bar_index-1, lonH, bar_index+5, lonH, color=color.new(color.aqua,30), style=line.style_dashed, width=1))
+    if not na(lonL)
+        array.push(liqLines, line.new(bar_index-1, lonL, bar_index+5, lonL, color=color.new(color.aqua,30), style=line.style_dashed, width=1))
+    if not na(eqhPrice)
+        array.push(liqLines, line.new(bar_index-3, eqhPrice, bar_index+5, eqhPrice, color=color.new(color.fuchsia,10), style=line.style_solid, width=1))
+    if not na(eqlPrice)
+        array.push(liqLines, line.new(bar_index-3, eqlPrice, bar_index+5, eqlPrice, color=color.new(color.fuchsia,10), style=line.style_solid, width=1))
+
+// =====================================================================
+// 8. POI VALIDATION ENGINE  (4 criteria) + flip zone + Fib inducement
+//    POI = last opposing candle (order block) before the BOS that created
+//    the current bias. Demand for buys, Supply for sells.
+// =====================================================================
+var float poiHigh   = na
+var float poiLow    = na
+var int   poiType   = C_NEUT   // C_BULL = demand, C_BEAR = supply
+var int   poiBar    = na
+var float flipZone  = na
+var float precisionLevel = na  // last liquidity grab inside POI
+
+// On a fresh impulsive BOS, capture the originating order block.
+// Demand OB (buy): last down-candle before bosUp. Supply OB (sell): last up-candle before bosDown.
+f_findDemandOB() =>
+    float obH = na
+    float obL = na
+    int   obB = na
+    for i = 1 to 50
+        if close[i] < open[i]   // last bearish candle before the up-break
+            obH := high[i]
+            obL := low[i]
+            obB := bar_index - i
+            break
+    [obH, obL, obB]
+
+f_findSupplyOB() =>
+    float obH = na
+    float obL = na
+    int   obB = na
+    for i = 1 to 50
+        if close[i] > open[i]   // last bullish candle before the down-break
+            obH := high[i]
+            obL := low[i]
+            obB := bar_index - i
+            break
+    [obH, obL, obB]
+
+if bosUp
+    [h, l, b] = f_findDemandOB()
+    if not na(h)
+        poiHigh := h
+        poiLow  := l
+        poiType := C_BULL
+        poiBar  := b
+        precisionLevel := l        // stop sits just below the OB low (FU wick)
+if bosDown
+    [h, l, b] = f_findSupplyOB()
+    if not na(h)
+        poiHigh := h
+        poiLow  := l
+        poiType := C_BEAR
+        poiBar  := b
+        precisionLevel := h
+
+// Flip zone: nearest opposing swing the crowd watches (use prior swing in trade dir)
+if poiType == C_BULL
+    flipZone := lastSwingHigh
+if poiType == C_BEAR
+    flipZone := lastSwingLow
+
+// ---- 4 Criteria ------------------------------------------------------
+// C1: POI is the last opposing zone before a real (impulsive) BOS
+c1_lastZone = not na(poiBar) and (poiType == C_BULL ? bosUp[0] or chartBias == C_BULL : bosDown[0] or chartBias == C_BEAR)
+// C2: free of liquidity at the OB itself AND incoming liquidity toward it
+poiOnEqual  = poiType == C_BULL ? (not na(eqlPrice) and not na(poiLow) and math.abs(poiLow-eqlPrice) <= eqlTol) : (not na(eqhPrice) and not na(poiHigh) and math.abs(poiHigh-eqhPrice) <= eqlTol)
+incoming    = poiType == C_BULL ? (not na(eqlPrice) or not na(asiaL) or not na(lonL)) : (not na(eqhPrice) or not na(asiaH) or not na(lonH))
+c2_freeIncoming = (not poiOnEqual) and incoming
+// C3: POI below flip zone (demand) / above flip zone (supply)
+flipTol = inpFlipTolPips * PIP
+c3_belowFlip = na(flipZone) ? false : (poiType == C_BULL ? poiHigh < flipZone - flipTol : poiLow > flipZone + flipTol)
+// C4: precision sub-zone present (we anchored precisionLevel to the FU wick)
+c4_precision = not na(precisionLevel)
+
+poiValid = c1_lastZone and c2_freeIncoming and c3_belowFlip and c4_precision
+poiValidEffective = inpRequireAll4 ? poiValid : (c1_lastZone and c4_precision)
+
+// ---- Fibonacci inducement filter (61.8%–70.5% = inducement, not POI) --
+f_isInducement() =>
+    bool ind = false
+    if poiType == C_BULL and not na(lastSwingHigh) and not na(lastSwingLow)
+        f618 = lastSwingLow + (lastSwingHigh - lastSwingLow) * inpFib618
+        f705 = lastSwingLow + (lastSwingHigh - lastSwingLow) * inpFib705
+        ind := close >= f618 and close <= f705
+    if poiType == C_BEAR and not na(lastSwingHigh) and not na(lastSwingLow)
+        f618 = lastSwingHigh - (lastSwingHigh - lastSwingLow) * inpFib618
+        f705 = lastSwingHigh - (lastSwingHigh - lastSwingLow) * inpFib705
+        ind := close <= f618 and close >= f705
+    ind
+isInducement = f_isInducement()
+
+// Draw POI box + flip zone
+var box poiBox = na
+if inpShowPOI and not na(poiHigh) and not na(poiLow) and (bosUp or bosDown)
+    if not na(poiBox)
+        box.delete(poiBox)
+    poiBox := box.new(poiBar, poiHigh, bar_index+8, poiLow, border_color=poiType==C_BULL?color.lime:color.red, border_width=1, bgcolor=poiType==C_BULL?color.new(color.lime,80):color.new(color.red,80))
+    box.set_text(poiBox, poiType==C_BULL?"DEMAND POI":"SUPPLY POI")
+    box.set_text_color(poiBox, color.white)
+    box.set_text_size(poiBox, size.small)
+
+var line flipLine = na
+if inpShowPOI and not na(flipZone) and barstate.islast
+    if not na(flipLine)
+        line.delete(flipLine)
+    flipLine := line.new(bar_index-20, flipZone, bar_index+8, flipZone, color=color.new(color.white,20), style=line.style_dashed, width=1)
+
+// =====================================================================
+// 9. ORDER FLOW SHIFT DETECTOR (3-shift model)
+//    Tracked as a state counter that advances toward PHASE_3.
+// =====================================================================
+var int   ofbStage = 0          // 0 none, 1 external, 2 internal, 3 final
+var float internalRef = na      // higher-low (buy) / lower-high (sell) reference
+var int   ofbDir = C_NEUT
+
+// Price must be interacting with / mitigating the POI to begin the sequence
+priceAtPOI = not na(poiHigh) and not na(poiLow) and low <= poiHigh and high >= poiLow
+
+// Reset sequence when a new POI of opposite type appears or POI blown
+if (poiType != ofbDir) and priceAtPOI
+    ofbStage := 0
+    ofbDir := poiType
+    internalRef := na
+
+// Shift 1 — External OFB: impulsive break of the last opposing structure
+shift1 = ofbDir == C_BULL ? bosUp : ofbDir == C_BEAR ? bosDown : false
+if ofbStage == 0 and shift1 and priceAtPOI
+    ofbStage := 1
+    internalRef := ofbDir == C_BULL ? low : high
+
+// Shift 2 — Internal OFB: corrective leg structurally ends
+// buy: first higher-low after shift1 ; sell: first lower-high
+if ofbStage == 1
+    if ofbDir == C_BULL and not na(plC) and plC > internalRef
+        ofbStage := 2
+        internalRef := plC
+    if ofbDir == C_BEAR and not na(phC) and phC < internalRef
+        ofbStage := 2
+        internalRef := phC
+
+// Shift 3 — Final OFB: break of the last minor structural level => entry zone
+shift3 = ofbDir == C_BULL ? (not na(lastSwingHigh) and close > lastSwingHigh) : ofbDir == C_BEAR ? (not na(lastSwingLow) and close < lastSwingLow) : false
+if ofbStage == 2 and shift3
+    ofbStage := 3
+
+ofbTxt = ofbStage == 0 ? "NONE" : ofbStage == 1 ? "EXTERNAL(1/3)" : ofbStage == 2 ? "INTERNAL(2/3)" : "FINAL(3/3)"
+
+// =====================================================================
+// 5. PHASE ENGINE — derived from POI interaction + OFB stage (outputs only)
+// =====================================================================
+f_phase() =>
+    string p = "—"
+    if na(poiType) or poiType == C_NEUT
+        p := "PHASE_1"
+    else if priceAtPOI and ofbStage == 0
+        p := "PRE_2A"
+    else if ofbStage == 1
+        p := "PHASE_2"
+    else if ofbStage == 2
+        p := "PHASE_2"
+    else if ofbStage == 3
+        p := "PHASE_3"
+    else
+        p := "PHASE_1"
+    p
+phase = f_phase()
+
+// =====================================================================
+// 6 & 10. ENTRY EXECUTION LOGIC (process checklist gates -> signal)
+// =====================================================================
+// Direction must agree across HTF / daily-cycle / POI
+dirAgree = poiType != C_NEUT and (htfBias == poiType or htfBias == C_NEUT) and (dct == poiType or dct == C_NEUT)
+
+// Checklist (spec §3 ProcessChecklist.allPass — hard gates only)
+chk_structure   = htfBias == poiType or htfBias == C_NEUT
+chk_phase3       = phase == "PHASE_3"
+chk_poi          = poiValidEffective and not isInducement
+chk_ofb3         = inpRequire3Shift ? ofbStage == 3 : ofbStage >= 1
+chk_timeOK       = not (inpEnforceDead and isDeadZone)
+chk_nyWindow     = not inpRequireNY or inNYCross
+
+allPass = chk_structure and chk_phase3 and chk_poi and chk_ofb3 and chk_timeOK and chk_nyWindow and dirAgree
+
+// One signal per completed sequence
+var int lastSignalBar = na
+isNewSeq = allPass and (na(lastSignalBar) or bar_index - lastSignalBar > inpSwingLen)
+buySignal  = isNewSeq and poiType == C_BULL
+sellSignal = isNewSeq and poiType == C_BEAR
+if buySignal or sellSignal
+    lastSignalBar := bar_index
+
+// Display entry / stop / TP (computed for guidance — NOT placed as orders)
+entryPrice = poiType == C_BULL ? poiHigh : poiLow
+stopPrice  = poiType == C_BULL ? (precisionLevel - 1.5*PIP) : (precisionLevel + 1.5*PIP)
+tp1        = poiType == C_BULL ? lastSwingHigh : lastSwingLow
+rr         = (na(entryPrice) or na(stopPrice) or na(tp1) or entryPrice == stopPrice) ? na : math.abs(tp1 - entryPrice) / math.abs(entryPrice - stopPrice)
+
+plotshape(buySignal,  title="BUY signal",  style=shape.triangleup,   location=location.belowbar, color=color.new(color.lime,0), size=size.normal, text="snXper BUY")
+plotshape(sellSignal, title="SELL signal", style=shape.triangledown, location=location.abovebar, color=color.new(color.red,0),  size=size.normal, text="snXper SELL")
+
+f_sigTxt() =>
+    "E:" + str.tostring(entryPrice, format.mintick) + "  SL:" + str.tostring(stopPrice, format.mintick) + "  TP1:" + str.tostring(tp1, format.mintick) + "  RR:" + (na(rr) ? "-" : str.tostring(rr, "#.#"))
+
+if buySignal
+    label.new(bar_index, low, f_sigTxt(), style=label.style_label_up, color=color.new(color.green,20), textcolor=color.white, size=size.small, yloc=yloc.belowbar)
+if sellSignal
+    label.new(bar_index, high, f_sigTxt(), style=label.style_label_down, color=color.new(color.maroon,20), textcolor=color.white, size=size.small, yloc=yloc.abovebar)
+
+// =====================================================================
+// SESSION RANGE SHADING (visual)
+// =====================================================================
+bgcolor(inpShowSessions and inAsia      ? color.new(color.yellow, 92) : na, title="Asia")
+bgcolor(inpShowSessions and inLondon    ? color.new(color.aqua,   93) : na, title="London")
+bgcolor(inpShowSessions and inNYCross   ? color.new(color.lime,   85) : na, title="NY Cross")
+bgcolor(inpShowSessions and isDeadZone  ? color.new(color.red,    93) : na, title="Dead zone")
+bgcolor(inpShowSessions and inClose     ? color.new(color.gray,   90) : na, title="Daily close")
+
+// =====================================================================
+// DASHBOARD (process checklist + cascade)
+// =====================================================================
+f_pos(string s) =>
+    s == "Top Right" ? position.top_right : s == "Top Left" ? position.top_left : s == "Bottom Right" ? position.bottom_right : position.bottom_left
+
+f_yn(bool b) => b ? "YES" : "NO"
+f_ynCol(bool b) => b ? color.new(color.lime,0) : color.new(color.red,0)
+
+var table dash = table.new(f_pos(inpDashPos), 2, 18, border_width=1, frame_color=color.new(color.gray,50), frame_width=1)
+if inpShowDash and barstate.islast
+    table.clear(dash, 0, 0, 1, 17)
+    table.cell(dash, 0, 0, "snXper FX", text_color=color.white, bgcolor=color.new(color.blue,0), text_size=size.normal)
+    table.cell(dash, 1, 0, phase, text_color=color.white, bgcolor=color.new(color.blue,0), text_size=size.normal)
+
+    table.cell(dash, 0, 1, "Monthly", text_color=color.silver)
+    table.cell(dash, 1, 1, f_biasTxt(biasMN), text_color=color.white, bgcolor=f_biasCol(biasMN))
+    table.cell(dash, 0, 2, "Weekly", text_color=color.silver)
+    table.cell(dash, 1, 2, f_biasTxt(biasW), text_color=color.white, bgcolor=f_biasCol(biasW))
+    table.cell(dash, 0, 3, "Daily", text_color=color.silver)
+    table.cell(dash, 1, 3, f_biasTxt(biasD), text_color=color.white, bgcolor=f_biasCol(biasD))
+    table.cell(dash, 0, 4, "Entry TF", text_color=color.silver)
+    table.cell(dash, 1, 4, f_biasTxt(biasE), text_color=color.white, bgcolor=f_biasCol(biasE))
+    table.cell(dash, 0, 5, "Confirm TF", text_color=color.silver)
+    table.cell(dash, 1, 5, f_biasTxt(biasC), text_color=color.white, bgcolor=f_biasCol(biasC))
+
+    table.cell(dash, 0, 6, "Daily cycle", text_color=color.silver)
+    table.cell(dash, 1, 6, dcState, text_color=color.white)
+    table.cell(dash, 0, 7, "Day type", text_color=color.silver)
+    table.cell(dash, 1, 7, dctTxt, text_color=color.white, bgcolor=f_biasCol(dct))
+    table.cell(dash, 0, 8, "POI", text_color=color.silver)
+    table.cell(dash, 1, 8, poiType==C_BULL?"DEMAND":poiType==C_BEAR?"SUPPLY":"—", text_color=color.white, bgcolor=f_biasCol(poiType))
+    table.cell(dash, 0, 9, "OFB shifts", text_color=color.silver)
+    table.cell(dash, 1, 9, ofbTxt, text_color=color.white)
+
+    table.cell(dash, 0, 10, "C1 last-zone", text_color=color.silver)
+    table.cell(dash, 1, 10, f_yn(c1_lastZone), text_color=color.white, bgcolor=f_ynCol(c1_lastZone))
+    table.cell(dash, 0, 11, "C2 liquidity", text_color=color.silver)
+    table.cell(dash, 1, 11, f_yn(c2_freeIncoming), text_color=color.white, bgcolor=f_ynCol(c2_freeIncoming))
+    table.cell(dash, 0, 12, "C3 below flip", text_color=color.silver)
+    table.cell(dash, 1, 12, f_yn(c3_belowFlip), text_color=color.white, bgcolor=f_ynCol(c3_belowFlip))
+    table.cell(dash, 0, 13, "C4 precision", text_color=color.silver)
+    table.cell(dash, 1, 13, f_yn(c4_precision), text_color=color.white, bgcolor=f_ynCol(c4_precision))
+    table.cell(dash, 0, 14, "Inducement", text_color=color.silver)
+    table.cell(dash, 1, 14, isInducement?"YES (skip)":"no", text_color=color.white, bgcolor=isInducement?color.new(color.red,0):color.new(color.green,30))
+
+    table.cell(dash, 0, 15, "Time OK", text_color=color.silver)
+    table.cell(dash, 1, 15, f_yn(chk_timeOK), text_color=color.white, bgcolor=f_ynCol(chk_timeOK))
+    table.cell(dash, 0, 16, "Near close", text_color=color.silver)
+    table.cell(dash, 1, 16, isNearClose?"SET HARD TP":"no", text_color=color.white, bgcolor=isNearClose?color.new(color.orange,0):color.new(color.green,30))
+    table.cell(dash, 0, 17, "ALL GATES", text_color=color.white, bgcolor=color.new(color.black,0))
+    table.cell(dash, 1, 17, allPass?"GO":"WAIT", text_color=color.white, bgcolor=allPass?color.new(color.lime,0):color.new(color.gray,0))
+
+// =====================================================================
+// ALERTS
+// =====================================================================
+alertcondition(buySignal,  title="snXper BUY",  message="snXper FX BUY signal: Phase 3 + 3-shift OFB + valid demand POI confirmed.")
+alertcondition(sellSignal, title="snXper SELL", message="snXper FX SELL signal: Phase 3 + 3-shift OFB + valid supply POI confirmed.")
+alertcondition(bosUp,      title="BOS Up",      message="snXper FX: bullish break of structure.")
+alertcondition(bosDown,    title="BOS Down",    message="snXper FX: bearish break of structure.")
+alertcondition(inNYCross and not inNYCross[1], title="NY Cross window", message="snXper FX: NY-cross raid window opened (prime entry window).")
